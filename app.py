@@ -4,12 +4,19 @@ from PyPDF2 import PdfReader
 from docx import Document
 from pptx import Presentation
 import markdown
+from PIL import Image
+import easyocr
+import speech_recognition as sr
+from pydub import AudioSegment
+from moviepy.editor import VideoFileClip
 import os
 
 app = Flask(__name__)
 app.config['UPLOAD_FOLDER'] = 'static/uploads'
-
 ALLOWED_EXTENSIONS = {'pdf', 'png', 'jpg', 'jpeg', 'mp3', 'mp4', 'docx', 'pptx', 'md'}
+
+# Initialize EasyOCR once
+ocr_reader = easyocr.Reader(['en'])
 
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
@@ -20,17 +27,15 @@ def index():
 
 @app.route('/upload', methods=['POST'])
 def upload_file():
-    if 'file' not in request.files:
-        return redirect(request.url)
-    file = request.files['file']
-    youtube_link = request.form.get('youtube_link')
+    file = request.files.get('file')
+    youtube_url = request.form.get('youtube_url')
 
-    if file.filename == '' and not youtube_link:
-        return redirect(request.url)
+    # Handle YouTube URL
+    if youtube_url:
+        return render_template('result.html', text=f"Received YouTube URL: {youtube_url}", filename="YouTube Link")
 
-    # Handle YouTube link
-    if youtube_link:
-        return render_template('result.html', youtube_link=youtube_link)
+    if not file or file.filename == '':
+        return redirect(request.url)
 
     if file and allowed_file(file.filename):
         filename = secure_filename(file.filename)
@@ -41,38 +46,68 @@ def upload_file():
         file_ext = filename.rsplit('.', 1)[1].lower()
         extracted_text = ""
 
-        # Extract from PDF
-        if file_ext == 'pdf':
-            reader = PdfReader(filepath)
-            extracted_text = "\n".join([page.extract_text() or "" for page in reader.pages])
+        try:
+            # PDF
+            if file_ext == 'pdf':
+                reader = PdfReader(filepath)
+                extracted_text = "\n".join([page.extract_text() or "" for page in reader.pages])
 
-        # Extract from DOCX
-        elif file_ext == 'docx':
-            doc = Document(filepath)
-            extracted_text = "\n".join([para.text for para in doc.paragraphs if para.text.strip() != ""])
+            # DOCX
+            elif file_ext == 'docx':
+                doc = Document(filepath)
+                extracted_text = "\n".join([para.text for para in doc.paragraphs if para.text.strip() != ""])
 
-        # Extract from PPTX
-        elif file_ext == 'pptx':
-            prs = Presentation(filepath)
-            slides_text = []
-            for slide in prs.slides:
-                for shape in slide.shapes:
-                    if hasattr(shape, "text"):
-                        slides_text.append(shape.text)
-            extracted_text = "\n".join(slides_text)
+            # PPTX
+            elif file_ext == 'pptx':
+                prs = Presentation(filepath)
+                slides_text = []
+                for slide in prs.slides:
+                    for shape in slide.shapes:
+                        if hasattr(shape, "text"):
+                            slides_text.append(shape.text)
+                extracted_text = "\n".join(slides_text)
 
-        # Extract from Markdown
-        elif file_ext == 'md':
-            with open(filepath, 'r', encoding='utf-8') as f:
-                md_content = f.read()
-                extracted_text = markdown.markdown(md_content)
+            # Markdown
+            elif file_ext == 'md':
+                with open(filepath, 'r', encoding='utf-8') as f:
+                    md_content = f.read()
+                    extracted_text = markdown.markdown(md_content)
 
-        # For media/image files
-        elif file_ext in ['png', 'jpg', 'jpeg', 'mp3', 'mp4']:
-            extracted_text = f"Uploaded {file_ext.upper()} file successfully."
+            # Images (EasyOCR)
+            elif file_ext in ['png', 'jpg', 'jpeg']:
+                result = ocr_reader.readtext(filepath, detail=0)
+                extracted_text = "\n".join(result) if result else "No text found in image."
 
-        else:
-            extracted_text = "Unsupported file type."
+            # Audio (MP3)
+            elif file_ext == 'mp3':
+                temp_wav = filepath.rsplit('.', 1)[0] + "_temp.wav"
+                AudioSegment.from_mp3(filepath).export(temp_wav, format="wav")
+                r = sr.Recognizer()
+                with sr.AudioFile(temp_wav) as source:
+                    audio_data = r.record(source)
+                extracted_text = r.recognize_google(audio_data)
+                os.remove(temp_wav)
+
+            # Video (MP4)
+            elif file_ext == 'mp4':
+                temp_wav = filepath.rsplit('.', 1)[0] + "_audio.wav"
+                clip = VideoFileClip(filepath)
+                clip.audio.write_audiofile(temp_wav, codec='pcm_s16le')
+                r = sr.Recognizer()
+                with sr.AudioFile(temp_wav) as source:
+                    audio_data = r.record(source)
+                extracted_text = r.recognize_google(audio_data)
+                os.remove(temp_wav)
+
+            else:
+                extracted_text = "Unsupported file type."
+
+        except sr.UnknownValueError:
+            extracted_text = "Could not understand audio."
+        except sr.RequestError:
+            extracted_text = "Speech recognition service error."
+        except Exception as e:
+            extracted_text = f"Error processing file: {str(e)}"
 
         return render_template('result.html', text=extracted_text, filename=filename)
 
